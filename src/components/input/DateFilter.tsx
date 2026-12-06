@@ -93,7 +93,7 @@ export function DateFilter({
   };
 
   const renderValue = ({ defaultChildren }) => {
-    return value?.startsWith('range') || renderDate ? (
+    return (value?.startsWith('range') || renderDate) && startDate ? (
       <DateDisplay startDate={startDate} endDate={endDate} />
     ) : (
       defaultChildren
@@ -115,7 +115,16 @@ export function DateFilter({
         popoverProps={{
           side: side as any,
           align: (align === 'top' ? 'start' : align === 'bottom' ? 'end' : align) as any,
-          style: { minWidth: 200 },
+          style: isMobile
+            ? {
+                // Base UI's positioned wrapper contains React Zen's fullscreen popup.
+                position: 'fixed',
+                inset: 0,
+                width: '100vw',
+                height: '100dvh',
+                transform: 'none',
+              }
+            : { minWidth: 200 },
         }}
         isFullscreen={isMobile}
       >

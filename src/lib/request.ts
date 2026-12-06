@@ -1,30 +1,37 @@
 import { z } from 'zod';
+import { isReadOnlyApiRequest } from '@/lib/api-token';
 import { checkAuth } from '@/lib/auth';
 import { DEFAULT_PAGE_SIZE, FILTER_COLUMNS, OPERATORS } from '@/lib/constants';
-import { getAllowedUnits, getMinimumUnit, maxDate, parseDateRange } from '@/lib/date';
+import {
+  getAllowedUnits,
+  getMinimumUnit,
+  getPeriodDateRange,
+  maxDate,
+  parseDateRange,
+} from '@/lib/date';
 import { fetchWebsite } from '@/lib/load';
 import {
   filtersArrayToObject,
   parseSessionPropertyFilters,
   parseUniversalEventPropertyFilters,
 } from '@/lib/params';
-import { badRequest, unauthorized } from '@/lib/response';
+import { badRequest, forbidden, unauthorized } from '@/lib/response';
 import type { QueryFilters } from '@/lib/types';
 import { getWebsiteSegment } from '@/queries/drizzle';
 
 export async function parseRequest(
   request: Request,
   schema?: any,
-  options?: { skipAuth: boolean },
+  options?: { skipAuth?: boolean; allowTwoFactorSetup?: boolean },
 ): Promise<any> {
   const url = new URL(request.url);
   let query = Object.fromEntries(url.searchParams);
-  let body = await getJsonBody(request);
+  const isGet = request.method === 'GET' || request.method === 'HEAD';
+  let body = isGet ? undefined : await getJsonBody(request);
   let error: () => undefined | undefined | Response;
   let auth = null;
 
   if (schema) {
-    const isGet = request.method === 'GET';
     const rawQuery = query;
     const result = schema.safeParse(isGet ? query : body);
 
@@ -52,6 +59,18 @@ export async function parseRequest(
 
     if (!auth) {
       error = () => unauthorized();
+    } else if (auth.apiToken && !isReadOnlyApiRequest(request)) {
+      error = () =>
+        forbidden({
+          code: 'read-only-token',
+          message: 'API tokens are read-only',
+        });
+    } else if (auth.twoFactorSetupPending && !options?.allowTwoFactorSetup) {
+      error = () =>
+        forbidden({
+          code: 'two-factor-error-setup-required',
+          message: 'Two-factor authentication setup is required',
+        });
     }
   }
 
@@ -82,6 +101,17 @@ export function getRequestDateRange(query: Record<string, string>) {
   };
 }
 
+export function resolvePeriodDateRange(params: Record<string, any>, now = new Date()) {
+  if (!params.period) {
+    return params;
+  }
+
+  const timezone = params.timezone || 'UTC';
+  const { startDate, endDate } = getPeriodDateRange(params.period, timezone, now);
+
+  return { ...params, startAt: +startDate, endAt: +endDate, timezone };
+}
+
 export function getRequestFilters(query: Record<string, any>) {
   const result: Record<string, any> = {};
 
@@ -108,7 +138,7 @@ export async function getQueryFilters(
   params: Record<string, any>,
   websiteId?: string,
 ): Promise<QueryFilters> {
-  const dateRange = getRequestDateRange(params);
+  const dateRange = getRequestDateRange(resolvePeriodDateRange(params));
   const filters = getRequestFilters(params);
   const eventPropertyFilters = parseUniversalEventPropertyFilters(params);
   const sessionPropertyFilters = parseSessionPropertyFilters(params);
@@ -122,7 +152,10 @@ export async function getQueryFilters(
       const segmentParams = (await getWebsiteSegment(websiteId, params.segment))
         ?.parameters as Record<string, any>;
 
-      Object.assign(filters, filtersArrayToObject(segmentParams.filters));
+      // Stored filter names are free-form; without this a filter named e.g. "timezone"
+      // would replace the validated request value.
+      Object.assign(filters, getRequestFilters(filtersArrayToObject(segmentParams.filters)));
+      sessionPropertyFilters.push(...(segmentParams.sessionPropertyFilters ?? []));
 
       if (segmentParams.match) {
         match = segmentParams.match;
@@ -135,7 +168,7 @@ export async function getQueryFilters(
 
       const { startDate, endDate } = parseDateRange(cohortParams.dateRange);
 
-      const cohortFilters = cohortParams.filters.map(({ name, ...props }) => ({
+      const cohortFilters = (cohortParams.filters ?? []).map(({ name, ...props }) => ({
         ...props,
         name: `cohort_${name}`,
       }));

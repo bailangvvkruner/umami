@@ -33,17 +33,13 @@ export async function canViewReport(auth: Auth, report: Report | null) {
     return true;
   }
 
-  if (auth.user?.id === report.userId) {
-    return true;
-  }
-
   const section = getReportSection(report.type);
 
   if (section) {
     return !!(await canViewWebsiteSection(auth, report.websiteId, section));
   }
 
-  return !!auth.user && !!(await canViewWebsite(auth, report.websiteId));
+  return !!auth.user && !!(await canViewWebsite({ user: auth.user }, report.websiteId));
 }
 
 export async function canUpdateReport(auth: Auth, report: Report) {
@@ -52,10 +48,6 @@ export async function canUpdateReport(auth: Auth, report: Report) {
   }
 
   if (auth.user.isAdmin) {
-    return true;
-  }
-
-  if (auth.user.id === report.userId) {
     return true;
   }
 
@@ -68,10 +60,6 @@ export async function canDeleteReport(auth: Auth, report: Report) {
   }
 
   if (auth.user.isAdmin) {
-    return true;
-  }
-
-  if (auth.user.id === report.userId) {
     return true;
   }
 

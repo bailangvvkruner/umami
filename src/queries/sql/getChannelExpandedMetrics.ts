@@ -36,29 +36,10 @@ export async function getChannelExpandedMetrics(
       ...filters,
       websiteId,
     });
-  const needsBounceEvents = filters.excludeBounce !== true;
-  const bounceQuery = needsBounceEvents
-    ? `sum(case when visit_stats.c = 1 and coalesce(visit_events.has_custom_event, 0) = 0 then 1 else 0 end) as "bounces",`
-    : '0 as "bounces",';
-  const visitEventsQuery = needsBounceEvents
-    ? `,
-
-      visit_events as (
-        select
-          session_id,
-          visit_id,
-          1 as has_custom_event
-        from website_event
-        where website_id = {{websiteId}}
-          and created_at between {{startDate}} and {{endDate}}
-          and event_type = ${EVENT_TYPE.customEvent}
-        group by session_id, visit_id)`
-    : '';
-  const visitEventsJoin = needsBounceEvents
-    ? `left join visit_events
-        on visit_events.session_id = visit_stats.session_id
-        and visit_events.visit_id = visit_stats.visit_id`
-    : '';
+  const bounceQuery =
+    filters.excludeBounce !== true
+      ? `sum(case when visit_stats.c = 1 and visit_activity.has_custom_event = 0 then 1 else 0 end) as "bounces",`
+      : '0 as "bounces",';
 
   return rawQuery(
     `
@@ -128,12 +109,22 @@ export async function getChannelExpandedMetrics(
         select
           session_id,
           visit_id,
-          count(*) as c,
-          min(created_at) as min_time,
-          max(created_at) as max_time
+          count(*) as c
         from prefix
+        group by session_id, visit_id),
+
+      visit_activity as (
+        select
+          session_id,
+          visit_id,
+          min(created_at) as min_time,
+          max(created_at) as max_time,
+          max(case when event_type = ${EVENT_TYPE.customEvent} then 1 else 0 end) as has_custom_event
+        from website_event
+        where website_id = {{websiteId}}
+          and event_type != ${EVENT_TYPE.performance}
+          ${dateQuery}
         group by session_id, visit_id)
-      ${visitEventsQuery}
 
       select
         visit_channels.name,
@@ -141,12 +132,14 @@ export async function getChannelExpandedMetrics(
         count(distinct visit_stats.session_id) as "visitors",
         count(distinct visit_stats.visit_id) as "visits",
         ${bounceQuery}
-        sum(${getTimestampDiffSQL('visit_stats.min_time', 'visit_stats.max_time')}) as "totaltime"
+        sum(${getTimestampDiffSQL('visit_activity.min_time', 'visit_activity.max_time')}) as "totaltime"
       from visit_stats
       join visit_channels
         on visit_channels.session_id = visit_stats.session_id
         and visit_channels.visit_id = visit_stats.visit_id
-      ${visitEventsJoin}
+      join visit_activity
+        on visit_activity.session_id = visit_stats.session_id
+        and visit_activity.visit_id = visit_stats.visit_id
       group by visit_channels.name
       order by visitors desc, visits desc
       `,

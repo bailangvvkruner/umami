@@ -1,9 +1,15 @@
-import { enUS, fr } from 'date-fns/locale';
+import { enUS, fr, gl } from 'date-fns/locale';
 import { describe, expect, test } from 'vitest';
-import { getDateLocale, getTextDirection } from './lang';
+import { getDateLocale, getTextDirection, languages, loadDateLocale } from './lang';
 
 describe('getDateLocale', () => {
-  test('returns the configured date-fns locale', () => {
+  test('preserves weekStartsOn synchronously before lazy locale load', () => {
+    expect(getDateLocale('de-DE').options?.weekStartsOn).toBe(1);
+    expect(getDateLocale('fa-IR').options?.weekStartsOn).toBe(6);
+  });
+
+  test('returns the configured date-fns locale after loading', async () => {
+    await loadDateLocale('fr-FR');
     expect(getDateLocale('fr-FR')).toBe(fr);
   });
 
@@ -13,6 +19,14 @@ describe('getDateLocale', () => {
 
   test('falls back to en-US when a language has no dateLocale', () => {
     expect(getDateLocale('fo-FO')).toBe(enUS);
+    expect(getDateLocale('si-LK')).toBe(enUS);
+    expect(getDateLocale('ur-PK')).toBe(enUS);
+  });
+
+  test('uses the Galician locale for ga-ES', async () => {
+    expect(languages['ga-ES'].label).toBe('Galician (Spain)');
+    await loadDateLocale('ga-ES');
+    expect(getDateLocale('ga-ES')).toBe(gl);
   });
 });
 

@@ -1,6 +1,8 @@
 import { z } from 'zod';
+import { isUniqueConstraintError } from '@/db/errors';
 import { parseRequest } from '@/lib/request';
 import { badRequest, json, ok, serverError, unauthorized } from '@/lib/response';
+import { isValidLinkUrl } from '@/lib/url';
 import { canDeleteLink, canUpdateLink, canViewLink } from '@/permissions';
 import { deleteLink, getLink, updateLink } from '@/queries/drizzle';
 
@@ -25,7 +27,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ link
 export async function POST(request: Request, { params }: { params: Promise<{ linkId: string }> }) {
   const schema = z.object({
     name: z.string().max(100).optional(),
-    url: z.string().max(500).optional(),
+    url: z.string().trim().max(500).refine(isValidLinkUrl, { message: 'Invalid URL.' }).optional(),
     slug: z.string().min(8).max(100).optional(),
   });
 
@@ -46,8 +48,8 @@ export async function POST(request: Request, { params }: { params: Promise<{ lin
     const result = await updateLink(linkId, { name, url, slug });
 
     return Response.json(result);
-  } catch (e: any) {
-    if (e.message.toLowerCase().includes('unique constraint') && e.message.includes('slug')) {
+  } catch (e) {
+    if (isUniqueConstraintError(e, 'link.slug')) {
       return badRequest({ message: 'That slug is already taken.' });
     }
 

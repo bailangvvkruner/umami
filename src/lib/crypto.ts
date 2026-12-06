@@ -11,9 +11,26 @@ const ENC_POSITION = TAG_POSITION + TAG_LENGTH;
 
 const HASH_ALGO = 'sha512';
 const HASH_ENCODING = 'hex';
+const KEY_CACHE_LIMIT = 256;
+
+const derivedKeyCache = new Map<string, Buffer>();
+let cachedRawSecret: string | undefined;
+let cachedHashedSecret: string | undefined;
 
 const getKey = (password: string, salt: Buffer) =>
   crypto.pbkdf2Sync(password, salt, 10000, 32, 'sha512');
+
+function cacheDerivedKey(cacheKey: string, key: Buffer) {
+  if (derivedKeyCache.has(cacheKey)) {
+    derivedKeyCache.delete(cacheKey);
+  } else if (derivedKeyCache.size >= KEY_CACHE_LIMIT) {
+    const oldest = derivedKeyCache.keys().next().value;
+    if (oldest !== undefined) {
+      derivedKeyCache.delete(oldest);
+    }
+  }
+  derivedKeyCache.set(cacheKey, key);
+}
 
 export function encrypt(value: any, secret: any) {
   const iv = crypto.randomBytes(IV_LENGTH);
@@ -36,13 +53,23 @@ export function decrypt(value: any, secret: any) {
   const tag = str.subarray(TAG_POSITION, ENC_POSITION);
   const encrypted = str.subarray(ENC_POSITION);
 
-  const key = getKey(secret, salt);
+  const secretKey = String(secret);
+  const cacheKey = `${secretKey}:${salt.toString('hex')}`;
+  const cachedKey = derivedKeyCache.get(cacheKey);
+  const key = cachedKey ?? getKey(secretKey, salt);
 
   const decipher = crypto.createDecipheriv(ALGORITHM, key, iv);
 
   decipher.setAuthTag(tag);
 
-  return decipher.update(encrypted) + decipher.final('utf8');
+  const plaintext = decipher.update(encrypted) + decipher.final('utf8');
+
+  // Cache only after AES-GCM tag verification succeeds so invalid tokens cannot pollute the cache.
+  if (!cachedKey) {
+    cacheDerivedKey(cacheKey, key);
+  }
+
+  return plaintext;
 }
 
 export function hash(...args: string[]) {
@@ -53,9 +80,24 @@ export function md5(...args: string[]) {
   return crypto.createHash('md5').update(args.join('')).digest('hex');
 }
 
+const APP_SECRET_PLACEHOLDER = 'replace-with-a-random-64-character-hex-string';
+
 export function secret() {
-  if (!process.env.APP_SECRET) throw new Error('APP_SECRET is required.');
-  return hash(process.env.APP_SECRET);
+  const value = process.env.APP_SECRET;
+  const trimmed = value?.trim();
+
+  if (!trimmed || trimmed === APP_SECRET_PLACEHOLDER) {
+    throw new Error('APP_SECRET must be set to a random secret, not empty or the example value.');
+  }
+
+  if (value === cachedRawSecret && cachedHashedSecret) {
+    return cachedHashedSecret;
+  }
+
+  // Hash the raw value: changing the input would change derived visitor ids and invalidate tokens.
+  cachedRawSecret = value;
+  cachedHashedSecret = hash(value);
+  return cachedHashedSecret;
 }
 
 export function uuid(...args: any) {
@@ -71,9 +113,12 @@ export function createAuthKey() {
 }
 
 export function getSalt(saltRotation: string, createdAt: Date): string {
-  return hash(
-    (saltRotation === 'day' ? startOfDay : saltRotation === 'week' ? startOfWeek : startOfMonth)(
-      createdAt,
-    ).toUTCString(),
-  );
+  const period = saltRotation?.trim().toLowerCase();
+  const startOfPeriod = ['day', 'daily'].includes(period)
+    ? startOfDay
+    : ['week', 'weekly'].includes(period)
+      ? startOfWeek
+      : startOfMonth;
+
+  return hash(startOfPeriod(createdAt).toUTCString());
 }

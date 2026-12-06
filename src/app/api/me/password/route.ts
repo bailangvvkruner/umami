@@ -1,7 +1,9 @@
 import { z } from 'zod';
+import { hash, secret } from '@/lib/crypto';
+import { createSecureToken } from '@/lib/jwt';
 import { checkPassword, hashPassword } from '@/lib/password';
 import { parseRequest } from '@/lib/request';
-import { badRequest, json } from '@/lib/response';
+import { badRequest, json, notFound } from '@/lib/response';
 import { getUser, updateUser } from '@/queries/drizzle/user';
 
 export async function POST(request: Request) {
@@ -21,6 +23,10 @@ export async function POST(request: Request) {
 
   const user = await getUser(userId, { includePassword: true });
 
+  if (!user) {
+    return notFound();
+  }
+
   if (!checkPassword(currentPassword, user.password)) {
     return badRequest({ message: 'Current password is incorrect' });
   }
@@ -28,6 +34,7 @@ export async function POST(request: Request) {
   const password = hashPassword(newPassword);
 
   const updated = await updateUser(userId, { password });
+  const token = createSecureToken({ userId, role: user.role, pwd: hash(password) }, secret());
 
-  return json(updated);
+  return json({ ...updated, token });
 }

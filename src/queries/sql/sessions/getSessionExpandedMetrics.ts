@@ -36,27 +36,16 @@ export async function getSessionExpandedMetrics(
         joinSession: SESSION_COLUMNS.includes(type),
       },
     );
-  const needsBounceEvents = filters.excludeBounce !== true;
   const includeCountry = column === 'city' || column === 'region';
 
   if (type === 'language') {
     column = `lower(substr(${type}, 1, 2))`;
   }
-  const bounceQuery = needsBounceEvents
-    ? `sum(case when t.c = 1 and coalesce(e.has_custom_event, 0) = 0 then 1 else 0 end) as "bounces",`
-    : '0 as "bounces",';
-  const visitEventsJoin = needsBounceEvents
-    ? `left join (
-      select session_id, visit_id, 1 as "has_custom_event"
-      from website_event
-      where website_id = {{websiteId}}
-        and created_at between {{startDate}} and {{endDate}}
-        and event_type = ${EVENT_TYPE.customEvent}
-      group by 1, 2
-    ) as e
-      on e.session_id = t.session_id
-      and e.visit_id = t.visit_id`
-    : '';
+
+  const bounceQuery =
+    filters.excludeBounce !== true
+      ? `sum(case when t.c = 1 and v.has_custom_event = 0 then 1 else 0 end) as "bounces",`
+      : '0 as "bounces",';
 
   return rawQuery(
     `
@@ -67,16 +56,14 @@ export async function getSessionExpandedMetrics(
       count(distinct t.session_id) as "visitors",
       count(distinct t.visit_id) as "visits",
       ${bounceQuery}
-      sum(${getTimestampDiffSQL('t.min_time', 't.max_time')}) as "totaltime"
+      sum(${getTimestampDiffSQL('v.min_time', 'v.max_time')}) as "totaltime"
     from (
       select
         ${column} as "name",
         ${includeCountry ? 'country,' : ''}
         website_event.session_id,
         website_event.visit_id,
-        count(*) as "c",
-        min(website_event.created_at) as "min_time",
-        max(website_event.created_at) as "max_time"
+        count(*) as "c"
       from website_event
       ${cohortQuery}
       ${excludeBounceQuery}
@@ -88,7 +75,21 @@ export async function getSessionExpandedMetrics(
       group by name, website_event.session_id, website_event.visit_id
       ${includeCountry ? ', country' : ''}
     ) as t
-    ${visitEventsJoin}
+    join (
+      select
+        session_id,
+        visit_id,
+        min(created_at) as "min_time",
+        max(created_at) as "max_time",
+        max(case when event_type = ${EVENT_TYPE.customEvent} then 1 else 0 end) as "has_custom_event"
+      from website_event
+      where website_id = {{websiteId}}
+        and created_at between {{startDate}} and {{endDate}}
+        and event_type != ${EVENT_TYPE.performance}
+      group by 1, 2
+    ) as v
+      on v.session_id = t.session_id
+      and v.visit_id = t.visit_id
     where name != ''
     group by name 
     ${includeCountry ? ', country' : ''}

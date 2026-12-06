@@ -1,9 +1,9 @@
 import { and, asc, count, desc, eq, getTableColumns, isNull, sql } from 'drizzle-orm';
 import { getDatabase } from '@/db/client';
-import { deleteOwnedEntities } from '@/db/delete';
+import { deleteOwnedEntities, deleteWebsiteData } from '@/db/delete';
 import { contains, paginate } from '@/db/pagination';
-import { type NewTeam, team, teamUser, user, website } from '@/db/schema';
-import { ROLES } from '@/lib/constants';
+import { type NewTeam, report, segment, share, team, teamUser, user, website } from '@/db/schema';
+import { PERMISSIONS, ROLE_PERMISSIONS, ROLES } from '@/lib/constants';
 import { uuid } from '@/lib/crypto';
 import { sanitizeSortFilters } from '@/lib/sort';
 import type { QueryFilters } from '@/lib/types';
@@ -57,13 +57,14 @@ export async function getTeams(filters: QueryFilters = {}, userId?: string) {
     db.select({ count: count() }).from(team).where(where),
     options,
   );
-  if (!result.data.length) return result;
   const ids = JSON.stringify(result.data.map(row => row.id));
-  const members = await db
-    .select({ ...getTableColumns(teamUser), user: { id: user.id, username: user.username } })
-    .from(teamUser)
-    .leftJoin(user, eq(teamUser.userId, user.id))
-    .where(sql`${teamUser.teamId} in (select value from json_each(${ids}))`);
+  const members = result.data.length
+    ? await db
+        .select({ ...getTableColumns(teamUser), user: { id: user.id, username: user.username } })
+        .from(teamUser)
+        .leftJoin(user, eq(teamUser.userId, user.id))
+        .where(sql`${teamUser.teamId} in (select value from json_each(${ids}))`)
+    : [];
   return {
     ...result,
     data: result.data.map(row => ({
@@ -73,8 +74,18 @@ export async function getTeams(filters: QueryFilters = {}, userId?: string) {
   };
 }
 
-export function getUserTeams(userId: string, filters?: QueryFilters) {
-  return getTeams(filters, userId);
+export async function getUserTeams(userId: string, filters?: QueryFilters) {
+  const result = await getTeams(filters, userId);
+  const canUpdate = (role?: string) =>
+    (ROLE_PERMISSIONS[role] as readonly string[] | undefined)?.includes(PERMISSIONS.teamUpdate);
+
+  return {
+    ...result,
+    data: result.data.map(({ accessCode, ...row }) => ({
+      ...row,
+      ...(canUpdate(row.members.find(member => member.userId === userId)?.role) && { accessCode }),
+    })),
+  };
 }
 
 export function getAllUserTeams(userId: string) {
@@ -134,10 +145,15 @@ export function updateTeam(id: string, data: Partial<NewTeam>) {
 
 export function deleteTeam(id: string) {
   const db = getDatabase();
+  const websiteIds = sql`select website_id from website where team_id = ${id}`;
   return db.batch([
+    ...deleteWebsiteData(db, websiteIds),
+    db.delete(report).where(sql`${report.websiteId} in (${websiteIds})`),
+    db.delete(segment).where(sql`${segment.websiteId} in (${websiteIds})`),
+    db.delete(share).where(sql`${share.entityId} in (${websiteIds})`),
     ...deleteOwnedEntities(db, sql`team_id = ${id}`),
     db.delete(teamUser).where(eq(teamUser.teamId, id)),
-    db.update(website).set({ teamId: null }).where(eq(website.teamId, id)),
+    db.delete(website).where(eq(website.teamId, id)),
     db.delete(team).where(eq(team.id, id)).returning(),
   ]);
 }

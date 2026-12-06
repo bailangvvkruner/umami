@@ -16,6 +16,7 @@ import {
   saveEvent,
   saveSessionData,
   saveSessionLink,
+  tryClaimAnonymousSession,
   updateSession,
 } from '@/queries/sql';
 
@@ -25,6 +26,39 @@ interface Cache {
   visitId: string;
   iat: number;
   sessionLinkId?: string;
+}
+
+function resolveSession({
+  sourceId,
+  ip,
+  userAgent,
+  distinctId,
+  createdAt,
+  cache,
+  timestamp,
+}: {
+  sourceId: string;
+  ip: string;
+  userAgent: string;
+  distinctId?: string;
+  createdAt: Date;
+  cache: Cache | null;
+  timestamp?: number;
+}) {
+  const now = Math.floor(Date.now() / 1000);
+  const sessionSalt = getSalt(process.env.SALT_ROTATION || 'month', createdAt);
+  const visitSalt = hash(startOfHour(createdAt).toUTCString());
+  const sessionId = uuid(sourceId, ip, userAgent, sessionSalt, distinctId ?? '');
+  const sessionDrift = !!cache?.sessionId && cache.sessionId !== sessionId;
+  let visitId = cache?.visitId || uuid(sessionId, visitSalt);
+  let iat = cache?.iat || now;
+
+  if (sessionDrift || (!timestamp && now - iat > 1800)) {
+    visitId = uuid(sessionId, visitSalt);
+    iat = now;
+  }
+
+  return { sessionId, visitId, iat, sessionDrift };
 }
 
 // Reject strings whose first character is a spreadsheet formula trigger to
@@ -53,7 +87,7 @@ const schema = z.object({
       tag: safeStringParam().optional(),
       ip: z.string().optional(),
       userAgent: z.string().optional(),
-      timestamp: z.coerce.number().int().optional(),
+      timestamp: z.coerce.number().int().min(0).max(2147483647).optional(),
       id: z.string().optional(),
       browser: z.string().optional(),
       os: z.string().optional(),
@@ -111,6 +145,19 @@ export async function POST(request: Request) {
 
     const sourceId = websiteId || pixelId || linkId;
 
+    // Minimal client metadata for bot/IP gates before touching D1 or running UA parsers.
+    const { ip, userAgent } = await getClientInfo(request, payload, { minimal: true });
+
+    // Bot check
+    if (!process.env.DISABLE_BOT_CHECK && isbot(userAgent)) {
+      return json({ beep: 'boop' });
+    }
+
+    // IP block
+    if (hasBlockedIp(ip)) {
+      return forbidden();
+    }
+
     // Cache check
     let cache: Cache | null = null;
 
@@ -120,7 +167,7 @@ export async function POST(request: Request) {
       if (cacheHeader) {
         const result = await parseToken(cacheHeader, secret());
 
-        if (result?.type === CACHE_TOKEN_TYPE) {
+        if (result?.type === CACHE_TOKEN_TYPE && result.websiteId === websiteId) {
           cache = result;
         }
       }
@@ -138,37 +185,52 @@ export async function POST(request: Request) {
     // Carried forward in the cache token so repeat identify calls skip identity writes
     let sessionLinkId = cache?.sessionLinkId;
 
-    // Client info
-    const { ip, userAgent, device, browser, os, country, region, city } = await getClientInfo(
-      request,
-      payload,
-    );
-
-    // Bot check
-    if (!process.env.DISABLE_BOT_CHECK && isbot(userAgent)) {
-      return json({ beep: 'boop' });
-    }
-
-    // IP block
-    if (hasBlockedIp(ip)) {
-      return forbidden();
-    }
-
     const createdAt = timestamp ? new Date(timestamp * 1000) : new Date();
-    const now = Math.floor(Date.now() / 1000);
     const distinctId = truncateString(id, FIELD_LENGTH.distinctId);
+    const resolve = (distinctId?: string) =>
+      resolveSession({ sourceId, ip, userAgent, distinctId, createdAt, cache, timestamp });
 
-    const saltRotation = process.env.SALT_ROTATION || 'month';
-    const sessionSalt = getSalt(saltRotation, createdAt);
-    const visitSalt = hash(startOfHour(createdAt).toUTCString());
+    let { sessionId, visitId, iat, sessionDrift } = resolve(distinctId);
 
-    const sessionId = uuid(sourceId, ip, userAgent, sessionSalt, distinctId ?? '');
-    const sessionDrift = !!websiteId && !!cache?.sessionId && cache.sessionId !== sessionId;
-    const shouldEnsureSession = sessionDrift;
+    if (websiteId && distinctId && cache && sessionDrift) {
+      const anonymous = resolve();
 
-    // Create a session if not found
-    if (!cache?.sessionId || shouldEnsureSession) {
-      await createSession({
+      if (anonymous.sessionId === cache.sessionId) {
+        let claimed = cache.sessionLinkId === hash(cache.sessionId, distinctId);
+
+        if (!claimed) {
+          try {
+            claimed = await tryClaimAnonymousSession({
+              websiteId,
+              sessionId: cache.sessionId,
+              distinctId,
+              createdAt,
+            });
+          } catch (e) {
+            // eslint-disable-next-line no-console
+            console.error('Failed to claim anonymous session:', e);
+          }
+        }
+
+        if (claimed) {
+          ({ sessionId, visitId, iat, sessionDrift } = anonymous);
+        }
+      }
+    }
+
+    // Only parse browser/os/device/geo when a session row will actually be created.
+    const needsSession = !cache?.sessionId || sessionDrift;
+    let browser: string | undefined;
+    let os: string | undefined;
+    let device: string | undefined;
+    let country: string | undefined;
+    let region: string | undefined;
+    let city: string | undefined;
+    let pendingSession: Parameters<typeof createSession>[0] | undefined;
+
+    if (needsSession) {
+      ({ device, browser, os, country, region, city } = await getClientInfo(request, payload));
+      pendingSession = {
         id: sessionId,
         websiteId: sourceId,
         browser,
@@ -181,23 +243,7 @@ export async function POST(request: Request) {
         city,
         distinctId,
         createdAt,
-      });
-    }
-
-    // Visit info
-    let visitId = cache?.visitId || uuid(sessionId, visitSalt);
-    let iat = cache?.iat || now;
-
-    // A drifted cache session should start a fresh visit on the recomputed session.
-    if (sessionDrift) {
-      visitId = uuid(sessionId, visitSalt);
-      iat = now;
-    }
-
-    // Expire visit after 30 minutes
-    if (!timestamp && now - iat > 1800) {
-      visitId = uuid(sessionId, visitSalt);
-      iat = now;
+      };
     }
 
     if (type === COLLECTION_TYPE.event) {
@@ -311,8 +357,12 @@ export async function POST(request: Request) {
         ttclid,
         lifatid,
         twclid,
+        session: pendingSession,
       });
     } else if (type === COLLECTION_TYPE.identify) {
+      if (pendingSession) {
+        await createSession(pendingSession);
+      }
       if (websiteId && distinctId) {
         const newLinkId = hash(sessionId, distinctId);
 
@@ -375,6 +425,7 @@ export async function POST(request: Request) {
         fcp,
         ttfb,
         createdAt,
+        session: pendingSession,
       });
     }
 

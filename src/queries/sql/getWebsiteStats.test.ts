@@ -31,8 +31,8 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-describe('getWebsiteStats default bounce path', () => {
-  test('D1 uses a single grouped pass for the default path', async () => {
+describe('getWebsiteStats single-pass bounce and duration', () => {
+  test('uses one grouped pass that includes custom events in duration and bounce checks', async () => {
     const { getWebsiteStats, rawQueryMock } = await loadModule();
 
     await getWebsiteStats('website-1', {});
@@ -40,29 +40,45 @@ describe('getWebsiteStats default bounce path', () => {
     const [query] = rawQueryMock.mock.calls[0];
 
     expect(query).toContain('t.c = 1 and t.has_custom_event = 0');
+    expect(query).toContain('min(website_event.created_at) as "min_time"');
+    expect(query).toContain('max(website_event.created_at) as "max_time"');
     expect(query).toContain(
       'max(case when website_event.event_type = 2 then 1 else 0 end) as "has_custom_event"',
     );
+    expect(query).toContain(
+      'having sum(case when website_event.event_type NOT IN (2, 5) then 1 else 0 end) > 0',
+    );
     expect(query).not.toContain('left join (');
   });
-});
 
-describe('getWebsiteStats filtered bounce path', () => {
-  test('D1 switches to the visit-events join when event filters are present', async () => {
+  test('joins visit-level custom events and duration when event filters are present', async () => {
     const { getWebsiteStats, rawQueryMock } = await loadModule();
 
-    await getWebsiteStats('website-1', { path: '/pricing' } as any);
+    await getWebsiteStats('website-1', { referrer: 'google.com' } as any);
 
     const [query] = rawQueryMock.mock.calls[0];
 
-    expect(query).toContain('left join (');
-    expect(query).toContain('coalesce(e.has_custom_event, 0) = 0');
-    expect(query).toContain('event_type = 2');
+    expect(query).toContain('t.c = 1 and v.has_custom_event = 0');
+    expect(query).toContain('join (');
+    expect(query).toContain('min(created_at) as "min_time"');
+    expect(query).toContain('max(created_at) as "max_time"');
+    expect(query).toContain('and event_type != 5');
+  });
+
+  test('joins visit-level custom events and duration when eventType filter is present', async () => {
+    const { getWebsiteStats, rawQueryMock } = await loadModule();
+
+    await getWebsiteStats('website-1', { eventType: 1 } as any);
+
+    const [query] = rawQueryMock.mock.calls[0];
+
+    expect(query).toContain('t.c = 1 and v.has_custom_event = 0');
+    expect(query).toContain('join (');
   });
 });
 
 describe('getWebsiteStats excludeBounce path', () => {
-  test('D1 skips the extra join when excludeBounce is enabled on the filtered path', async () => {
+  test('returns 0 bounces when excludeBounce is enabled', async () => {
     const { getWebsiteStats, rawQueryMock } = await loadModule();
 
     await getWebsiteStats('website-1', { excludeBounce: true, path: '/pricing' } as any);
@@ -70,6 +86,5 @@ describe('getWebsiteStats excludeBounce path', () => {
     const [query] = rawQueryMock.mock.calls[0];
 
     expect(query).toContain('0 as "bounces"');
-    expect(query).not.toContain('left join (');
   });
 });

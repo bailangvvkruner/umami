@@ -1,7 +1,7 @@
 import { useEffect } from 'react';
 import { LOCALE_CONFIG } from '@/lib/constants';
 import { httpGet } from '@/lib/fetch';
-import { getDateLocale, getTextDirection } from '@/lib/lang';
+import { getDateLocale, getTextDirection, hasDateLocale, loadDateLocale } from '@/lib/lang';
 import { setItem } from '@/lib/storage';
 import { setLocale, useApp } from '@/store/app';
 import enUS from '../../../public/intl/messages/en-US.json';
@@ -11,23 +11,51 @@ const messages = {
   'en-US': enUS,
 };
 
+function withFallback(fallback: Record<string, any>, translated: Record<string, any> = {}) {
+  const result = { ...fallback };
+
+  for (const [key, value] of Object.entries(translated)) {
+    const isSection = value && typeof value === 'object' && !Array.isArray(value);
+    result[key] = isSection && fallback[key] ? withFallback(fallback[key], value) : value;
+  }
+
+  return result;
+}
+
 const selector = (state: { locale: string }) => state.locale;
+const timeFormatSelector = (state: { timeFormat: string }) => state.timeFormat;
 
 export function useLocale() {
   const locale = useApp(selector);
+  const timeFormat = useApp(timeFormatSelector);
   const forceUpdate = useForceUpdate();
   const dir = getTextDirection(locale);
   const dateLocale = getDateLocale(locale);
 
   async function loadMessages(locale: string) {
-    const { data } = await httpGet(`${process.env.basePath || ''}/intl/messages/${locale}.json`);
+    const { data } = await httpGet(
+      `${process.env.basePath || ''}/intl/messages/${locale}.json`,
+      {},
+      {},
+      'default',
+    );
 
-    messages[locale] = data;
+    messages[locale] = withFallback(enUS, data);
   }
 
   async function saveLocale(value: string) {
+    const tasks: Promise<unknown>[] = [];
+
     if (!messages[value]) {
-      await loadMessages(value);
+      tasks.push(loadMessages(value));
+    }
+
+    if (!hasDateLocale(value)) {
+      tasks.push(loadDateLocale(value));
+    }
+
+    if (tasks.length) {
+      await Promise.all(tasks);
     }
 
     setItem(LOCALE_CONFIG, value);
@@ -40,7 +68,7 @@ export function useLocale() {
   }
 
   useEffect(() => {
-    if (!messages[locale]) {
+    if (!messages[locale] || !hasDateLocale(locale)) {
       saveLocale(locale);
     }
   }, [locale]);
@@ -59,5 +87,5 @@ export function useLocale() {
     }
   }, []);
 
-  return { locale, saveLocale, messages, dir, dateLocale };
+  return { locale, saveLocale, messages, dir, dateLocale, timeFormat };
 }

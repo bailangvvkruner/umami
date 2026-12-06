@@ -1,9 +1,11 @@
 import { expect, test, vi } from 'vitest';
 import { ENTITY_TYPE } from '@/lib/constants';
-import { canViewReport, getReportSection } from './report';
-import { canViewWebsite } from './website';
+import { canDeleteReport, canUpdateReport, canViewReport, getReportSection } from './report';
+import { canDeleteWebsite, canUpdateWebsite, canViewWebsite } from './website';
 
 vi.mock('./website', () => ({
+  canDeleteWebsite: vi.fn(),
+  canUpdateWebsite: vi.fn(),
   canViewWebsite: vi.fn(),
 }));
 
@@ -122,4 +124,37 @@ test('canViewReport falls back to website access for authenticated users', async
       } as any,
     ),
   ).resolves.toBe(true);
+});
+
+test('canViewReport ignores a share token sent with an unrelated session', async () => {
+  vi.mocked(canViewWebsite).mockReset().mockResolvedValue(false);
+  const user = { id: 'user-1', username: 'user', role: 'user', isAdmin: false };
+
+  await expect(
+    canViewReport(
+      {
+        user,
+        shareToken: { shareType: ENTITY_TYPE.website, websiteId: 'website-1', parameters: {} },
+      },
+      { id: 'report-1', userId: 'owner-1', websiteId: 'website-1', type: 'heatmap' } as any,
+    ),
+  ).resolves.toBe(false);
+  expect(canViewWebsite).toHaveBeenCalledWith({ user }, 'website-1');
+});
+
+test('saved report creator loses access once they lose access to the website', async () => {
+  const creator = { id: 'owner-1', username: 'owner', role: 'user', isAdmin: false };
+  const report = {
+    id: 'report-1',
+    userId: 'owner-1',
+    websiteId: 'website-1',
+    type: 'funnel',
+  } as any;
+  vi.mocked(canViewWebsite).mockReset().mockResolvedValue(false);
+  vi.mocked(canUpdateWebsite).mockReset().mockResolvedValue(false);
+  vi.mocked(canDeleteWebsite).mockReset().mockResolvedValue(false);
+
+  await expect(canViewReport({ user: creator }, report)).resolves.toBe(false);
+  await expect(canUpdateReport({ user: creator }, report)).resolves.toBe(false);
+  await expect(canDeleteReport({ user: creator }, report)).resolves.toBe(false);
 });

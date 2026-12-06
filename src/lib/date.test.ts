@@ -13,13 +13,13 @@ import {
   startOfYear,
   subDays,
   subHours,
-  subMinutes,
   subMonths,
   subWeeks,
   subYears,
 } from 'date-fns';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import {
+  alignCompareSeries,
   formatDate,
   generateTimeSeries,
   getAllowedUnits,
@@ -30,15 +30,18 @@ import {
   getMinimumUnit,
   getMonthDateRangeValue,
   getOffsetDateRange,
+  getPeriodDateRange,
   getTimezone,
   isInvalidDate,
   isValidTimezone,
   maxDate,
   minDate,
   normalizeTimezone,
+  parseBackendDate,
   parseDateRange,
   parseDateValue,
 } from './date';
+import { loadDateLocale, setHour12 } from './lang';
 
 // A fixed instant used across timezone-sensitive tests. All expected date
 // values are recomputed with the same date-fns helpers the implementation
@@ -85,11 +88,45 @@ describe('parseDateValue', () => {
   });
 });
 
+describe('getPeriodDateRange', () => {
+  test('resolves rolling periods from now', () => {
+    expect(getPeriodDateRange('24h', 'UTC', NOW)).toEqual({
+      startDate: subHours(NOW, 24),
+      endDate: NOW,
+    });
+  });
+
+  test('resolves calendar periods in the timezone', () => {
+    const now = new Date('2026-07-24T12:00:00.000Z');
+
+    expect(getPeriodDateRange('today', 'America/Los_Angeles', now)).toEqual({
+      startDate: new Date('2026-07-24T07:00:00.000Z'),
+      endDate: new Date('2026-07-25T06:59:59.999Z'),
+    });
+    expect(getPeriodDateRange('0month', 'America/Los_Angeles', now)).toEqual({
+      startDate: new Date('2026-07-01T07:00:00.000Z'),
+      endDate: new Date('2026-08-01T06:59:59.999Z'),
+    });
+  });
+});
+
 describe('parseDateRange', () => {
   test('returns null for non-string input', () => {
     expect(parseDateRange(null as any)).toBeNull();
     expect(parseDateRange(123 as any)).toBeNull();
     expect(parseDateRange(undefined as any)).toBeNull();
+  });
+
+  test('returns null for invalid custom ranges', () => {
+    expect(parseDateRange('range:')).toBeNull();
+    expect(parseDateRange('range:NaN:NaN')).toBeNull();
+    expect(parseDateRange('range:12345:undefined')).toBeNull();
+    expect(parseDateRange('range:100000000000000000000000:0')).toBeNull();
+  });
+
+  test('returns null for unknown date values', () => {
+    expect(parseDateRange('invalid')).toBeNull();
+    expect(parseDateRange('7days')).toBeNull();
   });
 
   test('parses hour ranges', () => {
@@ -226,6 +263,21 @@ describe('getOffsetDateRange', () => {
     expect(shifted.endDate).toEqual(addMonths(range.endDate, -1));
   });
 
+  test.each([
+    ['2026-09-15T12:00:00', -1], // September (30 days) -> August (31 days)
+    ['2026-02-15T12:00:00', -1], // February (28 days) -> January (31 days)
+    ['2026-04-15T12:00:00', -1], // April (30 days) -> March (31 days)
+    ['2026-02-15T12:00:00', 1], // February (28 days) -> March (31 days)
+  ])('covers the whole target month when shifting a month range from %s by %i', (now, offset) => {
+    vi.setSystemTime(new Date(now));
+    const range = parseDateRange('0month');
+    const shifted = getOffsetDateRange(range, offset);
+    const target = addMonths(range.startDate, offset);
+
+    expect(shifted.startDate).toEqual(startOfMonth(target));
+    expect(shifted.endDate).toEqual(endOfMonth(target));
+  });
+
   test('shifts year ranges (year rollover)', () => {
     const range = parseDateRange('1year');
     const shifted = getOffsetDateRange(range, 1);
@@ -305,7 +357,7 @@ describe('getAllowedUnits', () => {
 
 describe('getCompareDate', () => {
   const startDate = new Date('2026-07-01T00:00:00Z');
-  const endDate = new Date('2026-07-08T00:00:00Z');
+  const endDate = new Date('2026-07-07T23:59:59.999Z');
 
   test('year over year shifts both bounds back one year', () => {
     expect(getCompareDate('yoy', startDate, endDate)).toEqual({
@@ -315,13 +367,41 @@ describe('getCompareDate', () => {
     });
   });
 
-  test('previous period shifts back by the span length', () => {
-    const result = getCompareDate('prev', startDate, endDate);
-    expect(result.compare).toBe('prev');
-    // 7 days = 10080 minutes
-    expect(result.startDate).toEqual(subMinutes(startDate, 10080));
-    expect(result.endDate).toEqual(subMinutes(endDate, 10080));
-    expect(result.endDate).toEqual(startDate);
+  test('previous period is the full span right before the start', () => {
+    expect(getCompareDate('prev', startDate, endDate)).toEqual({
+      compare: 'prev',
+      startDate: new Date('2026-06-24T00:00:00Z'),
+      endDate: new Date('2026-06-30T23:59:59.999Z'),
+    });
+  });
+
+  test('ongoing periods compare only the elapsed whole hours', () => {
+    const now = new Date('2026-07-01T10:30:00Z');
+
+    expect(getCompareDate('prev', startDate, endDate, now)).toEqual({
+      compare: 'prev',
+      startDate: new Date('2026-06-24T00:00:00Z'),
+      endDate: new Date('2026-06-24T09:59:59.999Z'),
+    });
+    expect(getCompareDate('yoy', startDate, endDate, now)).toEqual({
+      compare: 'yoy',
+      startDate: new Date('2025-07-01T00:00:00Z'),
+      endDate: new Date('2025-07-01T09:59:59.999Z'),
+    });
+  });
+
+  test('an ongoing period in its first hour has an empty comparison', () => {
+    const result = getCompareDate('prev', startDate, endDate, new Date('2026-07-01T00:20:00Z'));
+
+    expect(result.endDate < result.startDate).toBe(true);
+  });
+
+  test('finished periods ignore now', () => {
+    const now = new Date('2026-08-01T00:00:00Z');
+
+    expect(getCompareDate('prev', startDate, endDate, now)).toEqual(
+      getCompareDate('prev', startDate, endDate),
+    );
   });
 
   test('returns empty object for unknown compare modes', () => {
@@ -375,6 +455,37 @@ describe('formatDate', () => {
   });
 });
 
+describe('formatDate clock format', () => {
+  const date = new Date(2026, 9, 1, 13, 5, 9);
+
+  afterEach(() => {
+    setHour12(undefined);
+  });
+
+  test('follows the locale by default', async () => {
+    await loadDateLocale('de-DE');
+    expect(formatDate(date, 'p')).toBe('1:05 PM');
+    expect(formatDate(date, 'p', 'de-DE')).toBe('13:05');
+  });
+
+  test('forces 24-hour time', () => {
+    setHour12(false);
+    expect(formatDate(date, 'pp')).toBe('13:05:09');
+    expect(formatDate(date, 'PPpp')).toBe('Oct 1, 2026, 13:05:09');
+  });
+
+  test('forces 12-hour time', async () => {
+    await loadDateLocale('de-DE');
+    setHour12(true);
+    expect(formatDate(date, 'p', 'de-DE')).toBe('1:05 nachm.');
+  });
+
+  test('leaves date-only patterns untouched', () => {
+    setHour12(false);
+    expect(formatDate(date, 'PP')).toBe('Oct 1, 2026');
+  });
+});
+
 describe('generateTimeSeries', () => {
   test('fills gaps between min and max with null values (day unit)', () => {
     const min = new Date('2026-07-01T00:00:00');
@@ -401,12 +512,74 @@ describe('generateTimeSeries', () => {
     expect(series[4].y).toBeNull();
   });
 
+  test('places Z-suffixed backend buckets on their wall-clock hour', () => {
+    const min = new Date('2026-07-01T00:00:00');
+    const max = new Date('2026-07-01T02:00:00');
+    const series = generateTimeSeries(
+      [{ x: '2026-07-01T01:00:00Z', y: 5 }],
+      min,
+      max,
+      'hour',
+      'en-US',
+    );
+
+    expect(series.map(s => s.y)).toEqual([null, 5, null]);
+  });
+
   test('single bucket when min and max share a period', () => {
     const min = new Date('2026-07-01T03:00:00');
     const max = new Date('2026-07-01T21:00:00');
     const series = generateTimeSeries([], min, max, 'day', 'en-US');
     expect(series).toHaveLength(1);
     expect(series[0].y).toBeNull();
+  });
+});
+
+describe('alignCompareSeries', () => {
+  const yesterday = new Date('2026-09-24T00:00:00');
+  const today = new Date('2026-09-25T00:00:00');
+  const previous = [
+    { x: '2026-09-24T01:00:00Z', y: 5 },
+    { x: '2026-09-24 03:00:00', y: 7 },
+  ];
+
+  test('pairs buckets by offset from the period start', () => {
+    const series = alignCompareSeries(
+      previous,
+      yesterday,
+      today,
+      new Date('2026-09-25T04:59:59.999'),
+      'hour',
+    );
+
+    expect(series.map(({ y }) => y)).toEqual([0, 5, 0, 7, 0]);
+    expect(series[1]).toEqual({ x: '2026-09-25T01:00:00', y: 5, d: '2026-09-24T01:00:00Z' });
+    expect(series[0].d).toBe('2026-09-24T00:00:00');
+  });
+
+  test('stops at the end date', () => {
+    const series = alignCompareSeries(
+      previous,
+      yesterday,
+      today,
+      new Date('2026-09-25T02:35:00'),
+      'hour',
+    );
+
+    expect(series.map(({ y }) => y)).toEqual([0, 5, 0]);
+  });
+
+  test('keeps day positions across months of different length', () => {
+    const series = alignCompareSeries(
+      [{ x: '2026-08-02T00:00:00Z', y: 3 }],
+      new Date('2026-08-01T00:00:00'),
+      new Date('2026-09-01T00:00:00'),
+      new Date('2026-09-30T23:59:59.999'),
+      'day',
+    );
+
+    expect(series).toHaveLength(30);
+    expect(series[1]).toEqual({ x: '2026-09-02T00:00:00', y: 3, d: '2026-08-02T00:00:00Z' });
   });
 });
 
@@ -467,5 +640,15 @@ describe('isInvalidDate', () => {
     expect(isInvalidDate('2026-07-24')).toBe(false);
     expect(isInvalidDate(null)).toBe(false);
     expect(isInvalidDate(undefined)).toBe(false);
+  });
+});
+
+describe('parseBackendDate', () => {
+  test('reads Z-suffixed buckets as wall-clock time', () => {
+    expect(parseBackendDate('2026-10-01T00:00:00Z')).toEqual(new Date('2026-10-01T00:00:00'));
+  });
+
+  test('reads buckets without Z as local time', () => {
+    expect(parseBackendDate('2026-10-01 05:00:00')).toEqual(new Date('2026-10-01T05:00:00'));
   });
 });

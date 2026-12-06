@@ -1,6 +1,6 @@
 import { z } from 'zod';
-import { isValidTimezone, normalizeTimezone } from '@/lib/date';
-import { UNIT_TYPES } from './constants';
+import { DATE_PERIODS, isValidTimezone, normalizeTimezone } from '@/lib/date';
+import { DATA_TYPE, FIELD_LENGTH, UNIT_TYPES } from './constants';
 
 export const timezoneParam = z
   .string()
@@ -12,6 +12,44 @@ export const timezoneParam = z
 export const unitParam = z.string().refine(value => UNIT_TYPES.includes(value), {
   message: 'Invalid unit',
 });
+
+export const periodParam = z.enum(DATE_PERIODS);
+
+export function withPeriodDateRange<T extends z.ZodRawShape>(shape: T, required = true) {
+  return z
+    .object({
+      ...shape,
+      startAt: z.coerce.number().int().optional(),
+      endAt: z.coerce.number().int().optional(),
+      period: periodParam.optional(),
+    })
+    .superRefine((data: Record<string, unknown>, ctx) => {
+      const hasStartAt = data.startAt != null;
+      const hasEndAt = data.endAt != null;
+      const hasPeriod = data.period != null;
+
+      if (hasStartAt !== hasEndAt) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'startAt and endAt must be provided together',
+        });
+      }
+
+      if (required && !hasStartAt && !hasPeriod) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'Either startAt+endAt or period must be provided',
+        });
+      }
+
+      if (hasPeriod && (hasStartAt || hasEndAt)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'period cannot be combined with an explicit date range',
+        });
+      }
+    });
+}
 
 export const dateRangeParams = {
   startAt: z.coerce.number().optional(),
@@ -27,16 +65,30 @@ export function withDateRange<T extends z.ZodRawShape>(shape?: T) {
   return z
     .object({
       ...dateRangeParams,
+      period: periodParam.optional(),
       ...shape,
     })
     .superRefine((data: Record<string, unknown>, ctx) => {
       const hasTimestamps = data.startAt != null && data.endAt != null;
       const hasDates = data.startDate != null && data.endDate != null;
+      const hasExplicitRange =
+        data.startAt != null ||
+        data.endAt != null ||
+        data.startDate != null ||
+        data.endDate != null;
+      const hasPeriod = data.period != null;
 
-      if (!hasTimestamps && !hasDates) {
+      if (!hasTimestamps && !hasDates && !hasPeriod) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
-          message: 'Either startAt+endAt or startDate+endDate must be provided',
+          message: 'Either startAt+endAt, startDate+endDate, or period must be provided',
+        });
+      }
+
+      if (hasPeriod && hasExplicitRange) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'period cannot be combined with an explicit date range',
         });
       }
     });
@@ -326,6 +378,19 @@ export const reportResultSchema = z.intersection(
 
 export const segmentTypeParam = z.enum(['segment', 'cohort']);
 
+const propertyFilterParamSchema = z.object({
+  propertyName: z.string().min(1).max(FIELD_LENGTH.dataKey),
+  dataType: z.union([
+    z.literal(DATA_TYPE.string),
+    z.literal(DATA_TYPE.number),
+    z.literal(DATA_TYPE.boolean),
+    z.literal(DATA_TYPE.date),
+    z.literal(DATA_TYPE.array),
+  ]),
+  operator: operatorParam,
+  value: z.string(),
+});
+
 export const segmentParamSchema = z.object({
   filters: z
     .array(
@@ -336,6 +401,7 @@ export const segmentParamSchema = z.object({
       }),
     )
     .optional(),
+  sessionPropertyFilters: z.array(propertyFilterParamSchema).optional(),
   match: z.enum(['all', 'any']).optional(),
   dateRange: z.string().optional(),
   action: z

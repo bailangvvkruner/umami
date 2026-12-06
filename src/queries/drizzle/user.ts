@@ -3,6 +3,7 @@ import { getDatabase } from '@/db/client';
 import { deleteOwnedEntities, deleteWebsiteData } from '@/db/delete';
 import { contains, paginate } from '@/db/pagination';
 import {
+  apiToken,
   type NewUser,
   report,
   segment,
@@ -98,8 +99,8 @@ export function updateUser(id: string, data: Partial<NewUser>) {
 
 export function deleteUser(id: string) {
   const db = getDatabase();
-  const websiteIds = sql`select website_id from website where user_id = ${id}`;
   const teamIds = sql`select team_id from team_user where user_id = ${id} and role = ${ROLES.teamOwner}`;
+  const websiteIds = sql`select website_id from website where user_id = ${id} or team_id in (${teamIds})`;
   return db.batch([
     ...deleteWebsiteData(db, websiteIds),
     ...deleteOwnedEntities(db, sql`user_id = ${id} or team_id in (${teamIds})`),
@@ -108,9 +109,8 @@ export function deleteUser(id: string) {
       .where(sql`${report.userId} = ${id} or ${report.websiteId} in (${websiteIds})`),
     db.delete(segment).where(sql`${segment.websiteId} in (${websiteIds})`),
     db.delete(share).where(sql`${share.entityId} in (${websiteIds})`),
-    db.delete(website).where(eq(website.userId, id)),
+    db.delete(website).where(sql`${website.id} in (${websiteIds})`),
     db.update(website).set({ createdBy: null }).where(eq(website.createdBy, id)),
-    db.update(website).set({ teamId: null }).where(sql`${website.teamId} in (${teamIds})`),
     db.delete(team).where(sql`${team.id} in (${teamIds})`),
     db
       .delete(teamUser)
@@ -119,6 +119,7 @@ export function deleteUser(id: string) {
     db.delete(twoFactorBackupCode).where(eq(twoFactorBackupCode.userId, id)),
     db.delete(twoFactorOtpUsed).where(eq(twoFactorOtpUsed.userId, id)),
     db.delete(twoFactorRateLimit).where(eq(twoFactorRateLimit.userId, id)),
+    db.delete(apiToken).where(eq(apiToken.userId, id)),
     db.delete(user).where(eq(user.id, id)).returning(),
   ]);
 }

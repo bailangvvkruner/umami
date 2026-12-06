@@ -17,7 +17,7 @@ import { useUpdateQuery } from '@/components/hooks/queries/useUpdateQuery';
 import { RefreshCw } from '@/components/icons';
 import { LINKS_URL } from '@/lib/constants';
 import { getRandomChars } from '@/lib/generate';
-import { isValidUrl } from '@/lib/url';
+import { isValidLinkUrl } from '@/lib/url';
 
 const generateId = () => getRandomChars(9);
 
@@ -59,8 +59,8 @@ export function LinkEditForm({
     });
   };
 
-  const checkUrl = (url: string) => {
-    if (!isValidUrl(url)) {
+  const checkUrl = (url: string, formValues: { slug?: string }) => {
+    if (!isValidLinkUrl(url) || url === `${hostUrl}/${formValues.slug}`) {
       return t(labels.invalidUrl);
     }
     return true;
@@ -125,7 +125,7 @@ export function LinkEditForm({
               </Grid>
             )}
 
-            <Column>
+            <Column gap="1">
               <Label>{t(labels.link)}</Label>
               <Row alignItems="center" gap>
                 <TextField

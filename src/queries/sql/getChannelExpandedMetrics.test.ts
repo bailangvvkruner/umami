@@ -51,15 +51,15 @@ describe('getChannelExpandedMetrics D1 query', () => {
     expect(query).toContain('count(distinct visit_stats.session_id) as "visitors"');
     expect(query).toContain('count(distinct visit_stats.visit_id) as "visits"');
     expect(query).toContain(
-      'sum(case when visit_stats.c = 1 and coalesce(visit_events.has_custom_event, 0) = 0 then 1 else 0 end) as "bounces"',
+      'sum(case when visit_stats.c = 1 and visit_activity.has_custom_event = 0 then 1 else 0 end) as "bounces"',
     );
-    expect(query).toContain('visit_events as');
-    expect(query).toContain('left join visit_events');
+    expect(query).toContain('visit_activity as');
+    expect(query).toContain('join visit_activity');
     // getTimestampDiffSQL output is injected into the totaltime column
     expect(query).toContain('sum(ts_diff(min_time, max_time)) as "totaltime"');
     expect(getTimestampDiffSQL).toHaveBeenCalledWith(
-      'visit_stats.min_time',
-      'visit_stats.max_time',
+      'visit_activity.min_time',
+      'visit_activity.max_time',
     );
     expect(query).toContain(parseFiltersResult.filterQuery);
     expect(query).toContain(parseFiltersResult.cohortQuery);

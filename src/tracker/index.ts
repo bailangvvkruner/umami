@@ -200,6 +200,7 @@ type TrackerWindow = Window &
   };
 type TrackerDocument = Document & {
   currentScript: HTMLScriptElement | null;
+  prerendering?: boolean;
 };
 type MetricEntry = PerformanceEntry & {
   activationStart: number;
@@ -241,6 +242,7 @@ type MetricEntry = PerformanceEntry & {
   const website = config('website-id');
   const hostUrl = config('host-url');
   const beforeSend = config('before-send');
+  const distinctId = config('distinct-id') || undefined;
   const tag = config('tag') || undefined;
   const autoTrack = config('auto-track') !== _false;
   const dnt = config('do-not-track') === _true;
@@ -298,19 +300,54 @@ type MetricEntry = PerformanceEntry & {
 
   /* Event handlers */
 
-  const handlePush = (_state: unknown, _title: string, url?: string | URL | null) => {
+  let navigationSeq = 0;
+
+  const trackUrlChange = (url?: string | URL | null) => {
     if (!url) return;
+
+    const normalized = normalize(url);
+
+    // Return early if pushState/replaceState already handled this URL so currentRef stays valid.
+    if (normalized === currentUrl) return;
 
     if (typeof flushPerformance === 'function') {
       flushPerformance();
     }
 
     currentRef = currentUrl;
-    currentUrl = normalize(url);
+    currentUrl = normalized;
 
-    if (currentUrl !== currentRef && autoPageview) {
-      setTimeout(track, delayDuration);
+    if (autoPageview) {
+      const seq = ++navigationSeq;
+      const targetUrl = currentUrl;
+      const referrer = stripOrigin(currentRef);
+      setTimeout(
+        () =>
+          track({
+            ...getPayload(),
+            url: targetUrl,
+            referrer,
+            title:
+              seq === navigationSeq && normalize(location.href) === targetUrl
+                ? document.title
+                : undefined,
+          }),
+        delayDuration,
+      );
     }
+  };
+
+  const handlePush = (_state: unknown, _title: string, url?: string | URL | null) => {
+    if (!url) return;
+    trackUrlChange(location.href);
+  };
+
+  const handlePopState = () => {
+    const url = normalize(window.location.href);
+
+    if (url.split('#')[0] === currentUrl.split('#')[0]) return;
+
+    trackUrlChange(url);
   };
 
   const handlePathChanges = () => {
@@ -329,10 +366,11 @@ type MetricEntry = PerformanceEntry & {
 
     history.pushState = hook(history, 'pushState', handlePush);
     history.replaceState = hook(history, 'replaceState', handlePush);
+    window.addEventListener('popstate', handlePopState);
   };
 
   const handleClicks = () => {
-    const trackElement = async (el: Element) => {
+    const trackElement = async (el: Element, onAsyncHook?: (hook: Promise<unknown>) => void) => {
       const eventName = el.getAttribute(eventNameAttribute);
       if (eventName) {
         const eventData: EventData = {};
@@ -342,31 +380,31 @@ type MetricEntry = PerformanceEntry & {
           if (match) eventData[match[1]] = el.getAttribute(name) as string;
         });
 
-        return track(eventName, eventData);
+        return send({ ...getPayload(), name: eventName, data: eventData }, 'event', onAsyncHook);
       }
     };
     const onClick = (e: MouseEvent) => {
-      const el = e.target as Element;
+      const el = e.target as Element | null;
+      if (!el || typeof el.closest !== 'function') return;
       const eventEl = el.closest(`[${eventNameAttribute}]`);
       if (!eventEl) return;
 
-      if (eventEl.tagName === 'A' && (eventEl as HTMLAnchorElement).href) {
+      // Unloading would cancel an async beforeSend before the event goes out,
+      // so same-tab links wait only for that hook (not the collector response).
+      const holdNavigation = (hook: Promise<unknown>) => {
+        if (eventEl.tagName !== 'A' || !(eventEl as HTMLAnchorElement).href) return;
         const { href, target } = eventEl as HTMLAnchorElement;
-        const external =
-          target === '_blank' ||
-          e.ctrlKey ||
-          e.shiftKey ||
-          e.metaKey ||
-          (e.button && e.button === 1);
-        if (!external) e.preventDefault();
-        return trackElement(eventEl).finally(() => {
-          if (!external) {
-            (target === '_top' ? (top as WindowProxy).location : location).href = href;
-          }
-        });
-      }
+        if (target === '_blank' || e.ctrlKey || e.shiftKey || e.metaKey || e.button === 1) return;
 
-      return trackElement(eventEl);
+        e.preventDefault();
+        const navigate = () =>
+          setTimeout(() => {
+            (target === '_top' ? (top as WindowProxy).location : location).href = href;
+          });
+        hook.then(navigate, navigate);
+      };
+
+      return trackElement(eventEl, holdNavigation);
     };
     document.addEventListener('click', onClick, true);
   };
@@ -377,10 +415,15 @@ type MetricEntry = PerformanceEntry & {
     disabled ||
     !website ||
     localStorage?.getItem('umami.disabled') ||
+    (window.name === 'umami.disabled' && top !== window) ||
     (domain && !domains.includes(hostname)) ||
     (dnt && hasDoNotTrack());
 
-  const send = async (payload: Payload | null | undefined, type = 'event'): Promise<void> => {
+  const send = async (
+    payload: Payload | null | undefined,
+    type = 'event',
+    onAsyncHook?: (hook: Promise<unknown>) => void,
+  ): Promise<void> => {
     if (trackingDisabled()) return;
 
     const callback = (window as unknown as Record<string, unknown>)[beforeSend as string] as
@@ -388,7 +431,15 @@ type MetricEntry = PerformanceEntry & {
       | undefined;
 
     if (typeof callback === 'function') {
-      payload = await Promise.resolve(callback(type, payload as Payload));
+      const result = callback(type, payload as Payload);
+      // Accept any thenable, not only native Promises, and invoke its .then() once.
+      if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+        const hook = Promise.resolve(result);
+        onAsyncHook?.(hook);
+        payload = await hook;
+      } else {
+        payload = result as Payload | null | undefined;
+      }
     }
 
     if (!payload) return;
@@ -448,7 +499,6 @@ type MetricEntry = PerformanceEntry & {
       identity = nextIdentity;
     }
 
-    cache = '';
     return send(
       {
         ...getPayload(),
@@ -467,6 +517,25 @@ type MetricEntry = PerformanceEntry & {
     let isInitialLoad = true;
     let activationStart = 0;
     let pageStartTime = 0;
+
+    const getEntriesByType = (type: string): MetricEntry[] => {
+      try {
+        return (window.performance?.getEntriesByType?.(type) as MetricEntry[]) || [];
+      } catch {
+        return [];
+      }
+    };
+
+    const getFirstHiddenTime = () => {
+      if ((document as TrackerDocument).prerendering) return Infinity;
+      const navigationStart = getEntriesByType('navigation')[0]?.activationStart || 0;
+      const hidden = getEntriesByType('visibility-state').find(
+        entry => entry.name === 'hidden' && entry.startTime >= navigationStart,
+      );
+      return hidden?.startTime ?? (document.visibilityState === 'hidden' ? 0 : Infinity);
+    };
+
+    let firstHiddenTime = getFirstHiddenTime();
 
     const observe = (type: string, callback: (entry: MetricEntry) => void) => {
       try {
@@ -487,14 +556,20 @@ type MetricEntry = PerformanceEntry & {
 
     // FCP
     observe('paint', entry => {
-      if (entry.name === 'first-contentful-paint') {
+      if (
+        isInitialLoad &&
+        entry.name === 'first-contentful-paint' &&
+        entry.startTime < firstHiddenTime
+      ) {
         metrics.fcp = Math.max(entry.startTime - activationStart, 0);
       }
     });
 
     // LCP
     observe('largest-contentful-paint', entry => {
-      metrics.lcp = Math.max(entry.startTime - activationStart, 0);
+      if (isInitialLoad && entry.startTime < firstHiddenTime) {
+        metrics.lcp = Math.max(entry.startTime - activationStart, 0);
+      }
     });
 
     // CLS - session windows algorithm (gap < 1s, max 5s duration; report worst window)
@@ -554,14 +629,6 @@ type MetricEntry = PerformanceEntry & {
       }
     };
 
-    const getEntriesByType = (type: string): MetricEntry[] => {
-      try {
-        return (window.performance?.getEntriesByType?.(type) as MetricEntry[]) || [];
-      } catch {
-        return [];
-      }
-    };
-
     const applyFallbackMetrics = () => {
       if (!isInitialLoad) return;
 
@@ -576,7 +643,7 @@ type MetricEntry = PerformanceEntry & {
         const fcpEntry = getEntriesByType('paint')?.find(
           entry => entry.name === 'first-contentful-paint',
         );
-        if (fcpEntry) {
+        if (fcpEntry && fcpEntry.startTime < firstHiddenTime) {
           metrics.fcp = Math.max(fcpEntry.startTime - activationStart, 0);
         }
       }
@@ -584,7 +651,7 @@ type MetricEntry = PerformanceEntry & {
       if (metrics.lcp === undefined) {
         const lcpEntries = getEntriesByType('largest-contentful-paint');
         const lcpEntry = lcpEntries?.[lcpEntries.length - 1];
-        if (lcpEntry) {
+        if (lcpEntry && lcpEntry.startTime < firstHiddenTime) {
           metrics.lcp = Math.max(lcpEntry.startTime - activationStart, 0);
         }
       }
@@ -619,9 +686,15 @@ type MetricEntry = PerformanceEntry & {
     };
     timeoutId = setTimeout(sendPerformance, 10000);
 
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'hidden') sendPerformance();
-    });
+    const onVisibilityChange = (event: Event) => {
+      if (document.visibilityState === 'hidden') {
+        if (firstHiddenTime === Infinity) firstHiddenTime = event.timeStamp || performance.now();
+        sendPerformance();
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange, true);
+    document.addEventListener('prerenderingchange', onVisibilityChange, true);
     window.addEventListener('pagehide', sendPerformance);
   };
 
@@ -641,8 +714,12 @@ type MetricEntry = PerformanceEntry & {
   let initialized = false;
   let disabled = false;
   let cache: string | undefined;
-  let identity: string | undefined;
+  let identity = distinctId;
   let flushPerformance: (() => void) | undefined;
+
+  if (distinctId) {
+    void identify(distinctId);
+  }
 
   if (autoTrack && !trackingDisabled()) {
     if (document.readyState === 'complete') {

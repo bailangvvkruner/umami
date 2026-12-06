@@ -1,9 +1,9 @@
 import { Column, Text } from '@umami/react-zen';
-import { useSpring, useTransform } from 'motion/react';
-import { useEffect, useRef } from 'react';
-import { AnimatedDiv } from '@/components/common/AnimatedDiv';
+import { useRef } from 'react';
+import { AnimatedNumber } from '@/components/common/AnimatedNumber';
 import { Badge } from '@/components/common/Badge';
 import { useMessages } from '@/components/hooks';
+import { useReducedMotion } from '@/components/hooks/useReducedMotion';
 import { WEB_VITALS_THRESHOLDS } from '@/lib/constants';
 import { formatNumber } from '@/lib/format';
 import styles from './PerformanceCard.module.css';
@@ -40,19 +40,13 @@ export const PerformanceCard = ({
   selected = false,
 }: PerformanceCardProps) => {
   const { t, labels } = useMessages();
+  const reducedMotion = useReducedMotion();
   const rating = getRating(metric, value);
   const prevMetricRef = useRef(metric);
   const metricChanged = prevMetricRef.current !== metric;
   if (metricChanged) prevMetricRef.current = metric;
 
   const target = !Number.isNaN(value) ? value : 0;
-  const spring = useSpring(target, { stiffness: 170, damping: 26 });
-  const display = useTransform(spring, n => formatValue(n));
-
-  useEffect(() => {
-    if (metricChanged) spring.jump(target);
-    else spring.set(target);
-  }, [target, metricChanged, spring]);
 
   return (
     <Column
@@ -61,7 +55,7 @@ export const PerformanceCard = ({
       paddingX="6"
       paddingY="4"
       borderRadius
-      backgroundColor="surface-base"
+      backgroundColor="surface"
       border
       gap="4"
       onClick={onClick}
@@ -71,7 +65,12 @@ export const PerformanceCard = ({
         {label}
       </Text>
       <Text size="4xl" weight="bold" wrap="nowrap">
-        <AnimatedDiv>{display}</AnimatedDiv>
+        <AnimatedNumber
+          value={target}
+          initialValue={target}
+          format={formatValue}
+          animate={!reducedMotion && !metricChanged}
+        />
       </Text>
       <Badge variant={RATING_VARIANTS[rating]}>
         {t(labels[rating === 'needs-improvement' ? 'needsImprovement' : rating])}

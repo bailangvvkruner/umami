@@ -14,7 +14,8 @@ import {
 import { useRouter } from 'next/navigation';
 import { useEffect, useRef, useState } from 'react';
 import { OtpInput } from '@/components/common/OtpInput';
-import { useMessages, useTwoFactorVerifyMutation } from '@/components/hooks';
+import { useTwoFactorVerifyMutation } from '@/components/hooks/queries/useTwoFactorVerifyMutation';
+import { useMessages } from '@/components/hooks/useMessages';
 import { Logo } from '@/components/svg';
 import { setClientAuthToken } from '@/lib/client';
 import { setUser } from '@/store/app';
@@ -69,6 +70,7 @@ export function LoginTwoFactorPage() {
       if (err.lockedUntil) {
         setLockUntil(new Date(err.lockedUntil));
       }
+      setOtpValue('');
       setError(getErrorMessage(err));
     }
   };
@@ -111,12 +113,14 @@ export function LoginTwoFactorPage() {
                   if (error) setError(null);
                 }}
                 onComplete={val => submitVerification(val)}
-                disabled={!!lockUntil || isPending}
+                disabled={!!lockUntil}
+                readOnly={isPending}
+                autoFocus
               />
             </Column>
           ) : (
             <FormField label={t(labels.twoFactorBackupCode)} name="backupCode">
-              <TextField autoComplete="off" />
+              <TextField autoComplete="off" autoFocus />
             </FormField>
           )}
 

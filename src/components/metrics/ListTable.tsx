@@ -1,13 +1,14 @@
 import { Column, Grid, Row, Text } from '@umami/react-zen';
-import { useSpring, useTransform } from 'motion/react';
-import { type ReactNode, useEffect } from 'react';
+import type { ReactNode } from 'react';
 import { List, type RowComponentProps } from 'react-window';
-import { AnimatedDiv } from '@/components/common/AnimatedDiv';
+import { AnimatedNumber } from '@/components/common/AnimatedNumber';
 import { Empty } from '@/components/common/Empty';
 import { useMessages, useMobile } from '@/components/hooks';
+import { useReducedMotion } from '@/components/hooks/useReducedMotion';
 import { formatLongNumber } from '@/lib/format';
 
 const ITEM_SIZE = 30;
+const formatPercent = (n: number) => `${n?.toFixed?.(0)}%`;
 
 interface ListData {
   label: string;
@@ -43,6 +44,7 @@ export function ListTable({
 }: ListTableProps) {
   const { t, labels } = useMessages();
   const { isPhone } = useMobile();
+  const reducedMotion = useReducedMotion();
 
   const getRow = (row: ListData, index: number) => {
     const { label, count, percent } = row;
@@ -53,17 +55,13 @@ export function ListTable({
         label={renderLabel ? renderLabel(row, index) : (label ?? t(labels.unknown))}
         value={count}
         percent={percent}
-        animate={animate && !virtualize}
+        animate={animate && !virtualize && !reducedMotion}
         showPercentage={showPercentage}
         change={renderChange ? renderChange(row, index) : null}
         formatCount={formatCount}
         isPhone={isPhone}
       />
     );
-  };
-
-  const ListTableRow = ({ index, style }: RowComponentProps) => {
-    return <div style={style}>{getRow(data[index], index)}</div>;
   };
 
   return (
@@ -87,8 +85,8 @@ export function ListTable({
             defaultHeight={itemCount * ITEM_SIZE}
             rowCount={data.length}
             rowHeight={ITEM_SIZE}
-            rowComponent={ListTableRow}
-            rowProps={{}}
+            rowComponent={VirtualRow}
+            rowProps={{ renderRow: index => getRow(data[index], index) }}
           />
         ) : (
           data.map(getRow)
@@ -96,6 +94,14 @@ export function ListTable({
       </Column>
     </Column>
   );
+}
+
+function VirtualRow({
+  index,
+  style,
+  renderRow,
+}: RowComponentProps<{ renderRow: (index: number) => ReactNode }>) {
+  return <div style={style}>{renderRow(index)}</div>;
 }
 
 const AnimatedRow = ({
@@ -109,20 +115,8 @@ const AnimatedRow = ({
   isPhone,
 }) => {
   const y = !Number.isNaN(value) ? value : 0;
-  const ySpring = useSpring(0, { stiffness: 170, damping: 26 });
-  const widthSpring = useSpring(0, { stiffness: 170, damping: 26 });
-  const yText = useTransform(ySpring, n => (formatCount ? formatCount(n) : formatLongNumber(n)));
-  const widthText = useTransform(widthSpring, n => `${n?.toFixed?.(0)}%`);
-
-  useEffect(() => {
-    if (animate) {
-      ySpring.set(y);
-      widthSpring.set(percent);
-    } else {
-      ySpring.jump(y);
-      widthSpring.jump(percent);
-    }
-  }, [y, percent, animate, ySpring, widthSpring]);
+  const pct = !Number.isNaN(percent) ? percent : 0;
+  const formatter = formatCount || formatLongNumber;
 
   return (
     <Grid
@@ -145,7 +139,7 @@ const AnimatedRow = ({
       >
         {change}
         <Text weight="bold">
-          <AnimatedDiv title={String(value)}>{yText}</AnimatedDiv>
+          <AnimatedNumber value={y} format={formatter} animate={animate} title={String(value)} />
         </Text>
       </Row>
       {showPercentage && (
@@ -158,7 +152,7 @@ const AnimatedRow = ({
           color="muted"
           paddingLeft="3"
         >
-          <AnimatedDiv>{widthText}</AnimatedDiv>
+          <AnimatedNumber value={pct} format={formatPercent} animate={animate} />
         </Row>
       )}
     </Grid>
